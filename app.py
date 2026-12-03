@@ -1,4 +1,4 @@
-import os, sqlite3, urllib.parse, time, re, io
+import os, sqlite3, urllib.parse, time, re, io, json
 import streamlit as st
 import pandas as pd
 from curl_cffi import requests
@@ -37,78 +37,65 @@ def fetch_page(url, timeout=15):
     except Exception: 
         return None
 
-# ============ الزحف المخصص (بدون API) ============
+# ============ الزحف الجذري (بدون API) ============
 def scrape_pure(url, target_date, deep_scrape=False):
     res = fetch_page(url, timeout=30)
     if not res: return None, "فشل الاتصال بالموقع."
     
     soup = BeautifulSoup(res.text, 'html.parser')
-    for s in soup(["script", "style"]): s.extract()
-    
     jobs = []
-    seen_links = set()
 
-    # البحث عن بطاقات الوظائف في موقع Azubi
-    # نبحث عن أي رابط يحتوي على كلمة ausbildungsplatz
-    for a in soup.find_all('a', href=True):
-        href = urllib.parse.urljoin(url, a['href'])
-        
-        if '/ausbildungsplatz/' in href and href not in seen_links:
-            seen_links.add(href)
-            
-            # محاولة استخراج العنوان والشركة والمدينة من العنصر الأب
-            parent = a.find_parent(['article', 'div'], class_=re.compile(r'card|teaser|job|result', re.I))
-            if not parent:
-                parent = a.parent
-                
-            text = parent.get_text(separator='|', strip=True) if parent else a.get_text(strip=True)
-            
-            # إذا كان النص قصيراً جداً، نتجاهله (قد يكون رابطاً وهمياً)
-            if len(text) < 10: continue
+    # 1. محاولة سحب البيانات المخفية (Next.js / JSON-LD)
+    next_data = soup.find('script', id='__NEXT_DATA__')
+    if next_data:
+        try:
+            data = json.loads(next_data.string)
+            # البحث في البيانات عن مصفوفة الوظائف
+            json_str = json.dumps(data)
+            # البحث عن أي كائن يحتوي على 'title' و 'company'
+            matches = re.findall(r'\{[^{}]*"title"[^{}]*\}', json_str)
+            for m in matches:
+                try:
+                    item = json.loads(m)
+                    if 'title' in item and ('company' in item or 'employer' in item):
+                        jobs.append({
+                            "company": item.get('company', item.get('employer', 'غير محدد')),
+                            "title": item.get('title', 'بدون عنوان'),
+                            "city": item.get('city', 'غير محدد'),
+                            "link": urllib.parse.urljoin(url, item.get('url', item.get('link', ''))),
+                            "target_date": target_date,
+                            "description": item.get('description', ''),
+                            "full_text": json.dumps(item, ensure_ascii=False),
+                            "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
+                        })
+                except: pass
+        except: pass
 
-            # استخراج أولي (بدون ذكاء اصطناعي)
-            title = a.get_text(strip=True)
-            if not title or len(title) < 5:
-                title = "وظيفة بدون عنوان"
-                
-            # محاولة يائسة لإيجاد المدينة (البحث عن كلمات تدل على المدينة)
-            city = "غير محدد"
-            city_match = re.search(r'([A-ZÄÖÜ][a-zäöüß]+(?:\s[a-zäöüß]+)?)', text)
-            if city_match: city = city_match.group(1)
-
-            jobs.append({
-                "company": "شركة غير محددة",
-                "title": title,
-                "city": city,
-                "link": href,
-                "target_date": target_date,
-                "description": text[:1000],
-                "full_text": text,
-                "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
-            })
-
+    # 2. إذا لم نجد JSON، نبحث عن روابط الوظائف بعنف
     if not jobs:
-        return None, "لم يتم العثور على وظائف. جرب رابطاً آخر."
+        for a in soup.find_all('a', href=True):
+            href = urllib.parse.urljoin(url, a['href'])
+            if '/ausbildungsplatz/' in href or 'beruf/' in href:
+                title = a.get_text(strip=True)
+                if len(title) > 5:
+                    jobs.append({
+                        "company": "غير محدد", "title": title, "city": "غير محدد", "link": href,
+                        "target_date": target_date, "description": "", "full_text": "",
+                        "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
+                    })
 
-    # جلب تفاصيل أول 10 وظائف فقط
-    if deep_scrape:
-        for j in jobs[:10]: 
-            job_res = fetch_page(j['link'])
-            if job_res:
-                job_soup = BeautifulSoup(job_res.text, 'html.parser')
-                for s in job_soup(["script", "style"]): s.extract()
-                # البحث عن الشركة
-                company_tag = job_soup.find(class_=re.compile(r'company|firma', re.I))
-                if company_tag: j['company'] = company_tag.get_text(strip=True)
-                
-                # البحث عن المدينة
-                city_tag = job_soup.find(class_=re.compile(r'city|ort|location', re.I))
-                if city_tag: j['city'] = city_tag.get_text(strip=True)
-                
-                text = job_soup.get_text(separator='\n', strip=True)
-                j['full_text'] = text[:5000]
-                j['description'] = text[:1500]
-                time.sleep(0.5)
+    # 3. إذا فشل كل شيء، نعرض الروابط للتوضيح (حتى لا تضيع جهودك)
+    if not jobs:
+        all_links = []
+        for a in soup.find_all('a', href=True):
+            href = urllib.parse.urljoin(url, a['href'])
+            if href.startswith('http') and url in href:
+                all_links.append(href)
+        
+        unique_links = list(set(all_links))[:15]
+        debug_msg = "عذراً، لم أستطع قراءة تصميم الموقع. لكن إليك 15 رابطاً موجوداً فيه. انسخ أي رابط وأرسله لي، وسأعرف كيف أستخرجها فوراً:\n\n"
+        debug_msg += "\n".join(unique_links)
+        return None, debug_msg
 
     return jobs, None
 
@@ -119,20 +106,18 @@ init_db()
 with st.sidebar:
     st.title("🏭 مصنع البيانات")
     
-    st.subheader("🕷️ جلب العروض (بدون API)")
+    st.subheader("🕷️ جلب العروض")
     url_input = st.text_input("رابط الصفحة", value="https://www.azubi.de/beruf/ausbildung-pflegefachfrau/ausbildungsplaetze")
-    
-    # تمت إعادة خانة التاريخ
-    target_date_input = st.text_input("تاريخ البدء (للفلترة)", value="2027-04")
-    
-    deep_scrape = st.checkbox("جلب التفاصيل (أول 10 وظائف)", value=True)
+    target_date_input = st.text_input("تاريخ البدء", value="2027-04")
+    deep_scrape = st.checkbox("جلب التفاصيل", value=False)
     
     if st.button("🚀 بدء الزحف"):
         if url_input:
-            with st.spinner("جاري الزحف وقراءة الروابط..."):
+            with st.spinner("جاري تحليل الصفحة..."):
                 jobs, err = scrape_pure(url_input, target_date_input, deep_scrape)
                 if err: 
-                    st.error(err)
+                    st.error("حدث خطأ!")
+                    st.info(err)
                 elif jobs:
                     c = sqlite3.connect(DB)
                     for j in jobs:
@@ -168,7 +153,6 @@ else:
             st.write(f"**تاريخ البدء:** {j['target_date']}")
             st.write(f"**رابط الوظيفة:** [اضغط هنا]({j['link']})")
             
-            # الدستور (Prompt)
             prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل سحبتها من الموقع.
 --- السياق ---
 الوظيفة: {j['title']}
