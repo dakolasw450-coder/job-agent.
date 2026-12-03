@@ -1,14 +1,10 @@
-import os, sqlite3, urllib.parse, json, time, re, io
+import os, sqlite3, urllib.parse, time, re, io
 import streamlit as st
 import pandas as pd
-from google import genai
 from curl_cffi import requests
 from bs4 import BeautifulSoup
 
 DB = "jobs.db"
-GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-client = genai.Client(api_key=GEMINI_KEY)
-MODEL = "gemini-2.0-flash"
 
 def init_db():
     c = sqlite3.connect(DB)
@@ -35,7 +31,7 @@ def update_job(job_id, **kw):
     c.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*kw.values(), job_id))
     c.commit(); c.close()
 
-# ============ Enrichment Tools ============
+# ============ أدوات Enrichment (بدون API) ============
 EMAIL_RE = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
 BAD_EMAILS = ['example.com','sentry','.png','.jpg','.jpeg','.gif','.svg','.webp']
 
@@ -62,8 +58,6 @@ def find_company_info(company, city):
     if not website: return "", "", "", "لم يتم العثور على الموقع", ""
 
     emails, phone, source = set(), "", "الموقع الرسمي"
-    
-    # رابط المابس (للتأكيد)
     map_url = f"https://www.google.com/maps/search/?api=1&query={urllib.parse.quote_plus(company + ' ' + city)}"
 
     page = fetch_page(website)
@@ -79,7 +73,7 @@ def find_company_info(company, city):
                     emails.update(EMAIL_RE.findall(sub_page.text))
                     phone_match = re.search(r'(?:Tel|Telefon|Phone)[\s:]*([+0-9][0-9\s\-/]{7,})', sub_page.text, re.I)
                     if phone_match: phone = phone_match.group(1).strip()
-                    source = "صفحة Impressum/Kontakt الرسمية"
+                    source = "صفحة Impressum/Kontakt"
                 break
     
     clean_emails = [e for e in emails if not any(b in e.lower() for b in BAD_EMAILS)]
@@ -87,40 +81,52 @@ def find_company_info(company, city):
     
     return website, ", ".join(clean_emails[:2]), phone, source, map_url
 
-# ============ الزحف ============
-def scrape_url(url, target_date="2027-04", deep_scrape=False):
-    try:
-        res = requests.get(url, impersonate="chrome110", timeout=30)
-        soup = BeautifulSoup(res.text, 'html.parser')
-        for s in soup(["script", "style"]): s.extract()
-        text = soup.get_text(separator='\n', strip=True)[:40000]
-    except Exception as e:
-        return None, f"فشل الزحف: {e}"
-
-    prompt = f"""استخرج الوظائف التي تبدأ في {target_date} من النص التالي. 
-أرجع JSON نقي فقط يحتوي على: company, title, city, link, description (وصف مختصر للوظيفة).
-النص: {text}"""
+# ============ الزحف الصافي (Pure Scraping) ============
+def scrape_pure(url, deep_scrape=False):
+    """يزحف بدون أي API. يبحث عن بطاقات الوظائف في HTML."""
+    res = fetch_page(url, timeout=30)
+    if not res: return None, "فشل الاتصال بالموقع."
     
-    try:
-        resp = client.models.generate_content(model=MODEL, contents=prompt)
-        out = resp.text.strip().replace("```json", "").replace("```", "").strip()
-        a, b = out.find('['), out.rfind(']')
-        jobs = json.loads(out[a:b+1]) if a != -1 else []
-    except Exception as e:
-        return None, f"فشل استخراج البيانات: {e}"
+    soup = BeautifulSoup(res.text, 'html.parser')
+    for s in soup(["script", "style"]): s.extract()
+    
+    jobs = []
+    # البحث عن الروابط التي تشبه روابط الوظائف (استخراج عام)
+    # نبحث عن أي رابط يحتوي على كلمات مثل job, stelle, ausbildung
+    for a in soup.find_all('a', href=True):
+        href = a['href']
+        if any(k in href.lower() for k in ['/job/', '/stelle/', 'ausbildung', 'bewerbung']):
+            full_link = urllib.parse.urljoin(url, href)
+            title = a.get_text(strip=True)
+            
+            if len(title) > 5 and full_link not in [j['link'] for j in jobs]:
+                # محاولة استخراج اسم الشركة (نأخذ النص من العنصر الأب)
+                parent_text = a.parent.get_text(separator=' | ', strip=True)[:200] if a.parent else ""
+                
+                jobs.append({
+                    "company": "غير محدد (من الموقع)",
+                    "title": title,
+                    "city": "غير محدد",
+                    "link": full_link,
+                    "description": parent_text,
+                    "full_text": parent_text,
+                    "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
+                })
+    
+    if not jobs:
+        return None, "لم يتم العثور على روابط وظائف في هذه الصفحة. قد تحتاج لتحديث الكود ليتوافق مع تصميم الموقع."
 
+    # Enrichment
     if deep_scrape:
         for j in jobs:
             comp, city = j.get('company',''), j.get('city','')
-            if comp:
+            if comp and comp != "غير محدد (من الموقع)":
                 site, email, phone, source, map_url = find_company_info(comp, city)
                 j['website'] = site
                 j['email'] = email
                 j['phone'] = phone
                 j['contact_source'] = source
                 j['map_url'] = map_url
-                # نضع النص الأصلي كاملاً للتوثيق
-                j['full_text'] = text[:10000] 
                 time.sleep(1)
 
     return jobs, None
@@ -132,15 +138,14 @@ init_db()
 with st.sidebar:
     st.title("🏭 مصنع البيانات")
     
-    st.subheader("🕷️ جلب العروض")
+    st.subheader("🕷️ جلب العروض (بدون API)")
     url_input = st.text_input("رابط الصفحة")
-    date_input = st.text_input("تاريخ البدء", value="2027-04")
-    deep_scrape = st.checkbox("بحث عميق (إيميل، هاتف، مصدر)", value=True)
+    deep_scrape = st.checkbox("بحث عميق (إيميل وهاتف)", value=True)
     
     if st.button("🚀 بدء الزحف"):
         if url_input:
-            with st.spinner("جاري سحب العروض والتأكد من المصادر..."):
-                jobs, err = scrape_url(url_input, date_input, deep_scrape)
+            with st.spinner("جاري الزحف (بدون API)..."):
+                jobs, err = scrape_pure(url_input, deep_scrape)
                 if err: st.error(err)
                 elif jobs:
                     c = sqlite3.connect(DB)
@@ -155,7 +160,6 @@ with st.sidebar:
     st.divider()
     st.metric("إجمالي العروض", len(get_jobs()))
     
-    # تصدير الإكسل
     st.divider()
     st.subheader("📥 تحميل الإكسل")
     df = pd.DataFrame(get_jobs())
@@ -163,14 +167,7 @@ with st.sidebar:
         towrite = io.BytesIO()
         df.to_excel(towrite, index=False, engine='openpyxl')
         towrite.seek(0)
-        st.download_button(
-            label="⬇️ تحميل ملف Excel",
-            data=towrite,
-            file_name="Jobs_Data.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True
-        )
-        st.caption("💡 الملف يحتوي على مصدر المعلومة ورابط المابس.")
+        st.download_button("⬇️ تحميل ملف Excel", data=towrite, file_name="Jobs_Data.xlsx", use_container_width=True)
     else:
         st.info("لا توجد بيانات للتصدير.")
 
@@ -180,14 +177,13 @@ if not jl:
     st.info("لا توجد عروض بعد. ابدأ الزحف من الشريط الجانبي.")
 else:
     for j in jl:
-        with st.expander(f"{j['company']} — {j['title']} ({j['city']})"):
+        with st.expander(f"{j['title']} ({j['city']})"):
+            st.write(f"**رابط الوظيفة:** [اضغط هنا]({j['link']})")
             st.write(f"**إيميل:** {j['email'] or '❌'} | **هاتف:** {j['phone'] or '❌'}")
             st.write(f"**مصدر المعلومات:** {j['contact_source']}")
-            if j['map_url']:
-                st.markdown(f"🗺️ [تأكيد الموقع على Google Maps]({j['map_url']})")
             
-            # بناء سياق يعتمد على النص المسحوب وليس الرابط
-            prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل (لقد سحب النص من الموقع بواسطة أداة).
+            # نص السياق لـ ChatGPT
+            prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل.
 --- السياق (مستخرج) ---
 الشركة: {j['company']}
 الوظيفة: {j['title']}
@@ -200,18 +196,13 @@ else:
 وصف الوظيفة: 
 {j['description'] or 'غير متوفر'}
 
---- معلوماتي ---
-عمري 20 سنة، لغتي B2، أبحث عن تدريب وأحتاج سكناً.
-
 --- المطلوب ---
-اعتماداً على النص أعلاه، اكتب Anschreiben مخصص، واقترح بريداً رسمياً.
-(ملاحظة: لا تحاول فتح الروابط، النص جاهز أمامك)."""
+اعتماداً على النص أعلاه، اكتب Anschreiben مخصص."""
             
             encoded = urllib.parse.quote(prompt_text)
-            st.link_button("🤖 فتح ChatGPT (مع السياق الكامل)", f"https://chatgpt.com/?q={encoded}", use_container_width=True)
+            st.link_button("🤖 فتح ChatGPT (مع السياق)", f"https://chatgpt.com/?q={encoded}", use_container_width=True)
             
-            new_url = st.text_input("رابط المحادثة لحفظها:", value=j.get('chat_url', ''), key=f"url_{j['id']}")
-            if st.button("💾 حفظ الرابط", key=f"save_{j['id']}"):
+            new_url = st.text_input("رابط المحادثة:", value=j.get('chat_url', ''), key=f"url_{j['id']}")
+            if st.button("💾 حفظ", key=f"save_{j['id']}"):
                 update_job(j['id'], chat_url=new_url)
-                st.success("تم الحفظ!")
                 st.rerun()
