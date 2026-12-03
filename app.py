@@ -12,7 +12,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         company TEXT, title TEXT, city TEXT, link TEXT,
-        description TEXT, full_text TEXT, 
+        target_date TEXT, description TEXT, full_text TEXT, 
         email TEXT, website TEXT, phone TEXT, contact_source TEXT, map_url TEXT,
         status TEXT DEFAULT 'new', chat_url TEXT DEFAULT ''
     );
@@ -37,8 +37,8 @@ def fetch_page(url, timeout=15):
     except Exception: 
         return None
 
-# ============ الزحف الصافي (بدون API) ============
-def scrape_pure(url, deep_scrape=False):
+# ============ الزحف المخصص (بدون API) ============
+def scrape_pure(url, target_date, deep_scrape=False):
     res = fetch_page(url, timeout=30)
     if not res: return None, "فشل الاتصال بالموقع."
     
@@ -47,57 +47,67 @@ def scrape_pure(url, deep_scrape=False):
     
     jobs = []
     seen_links = set()
-    all_links_found = []
 
-    # استراتيجية 1: البحث عن العناوين (H2, H3) وسحب الرابط بداخلها
-    for h in soup.find_all(['h2', 'h3', 'h4']):
-        a = h.find('a', href=True)
-        if a:
-            href = urllib.parse.urljoin(url, a['href'])
-            title = h.get_text(strip=True)
-            if len(title) > 5 and href not in seen_links and not any(x in href.lower() for x in ['mailto', 'tel', 'javascript']):
-                seen_links.add(href)
-                jobs.append({
-                    "company": "غير محدد", "title": title, "city": "غير محدد", "link": href,
-                    "description": "", "full_text": "", "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
-                })
-
-    # استراتيجية 2: إذا فشلت الأولى، نبحث عن أي عنصر يحتوي على كلاس يدل على وظيفة
-    if not jobs:
-        for div in soup.find_all(class_=re.compile(r'job|stelle|ausbildung|card|teaser', re.I)):
-            a = div.find('a', href=True)
-            if a:
-                href = urllib.parse.urljoin(url, a['href'])
-                title = div.get_text(separator=' ', strip=True)[:100]
-                if len(title) > 10 and href not in seen_links and not any(x in href.lower() for x in ['mailto', 'tel', 'javascript']):
-                    seen_links.add(href)
-                    jobs.append({
-                        "company": "غير محدد", "title": title, "city": "غير محدد", "link": href,
-                        "description": "", "full_text": "", "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
-                    })
-
-    # إذا لم نجد شيئاً، نجمع كل الروابط لنعرضها للمستخدم
-    if not jobs:
-        for a in soup.find_all('a', href=True):
-            href = urllib.parse.urljoin(url, a['href'])
-            title = a.get_text(strip=True)
-            if len(title) > 10 and not any(x in href.lower() for x in ['mailto', 'tel', 'javascript', 'facebook', 'instagram', 'linkedin']):
-                all_links_found.append(f"{title} -> {href}")
+    # البحث عن بطاقات الوظائف في موقع Azubi
+    # نبحث عن أي رابط يحتوي على كلمة ausbildungsplatz
+    for a in soup.find_all('a', href=True):
+        href = urllib.parse.urljoin(url, a['href'])
         
-        debug_msg = "لم يتم العثور على وظائف بالطرق التقليدية. إليك كل الروابط الموجودة في الصفحة لتختار منها:\n\n"
-        debug_msg += "\n".join(all_links_found[:20])
-        return None, debug_msg
+        if '/ausbildungsplatz/' in href and href not in seen_links:
+            seen_links.add(href)
+            
+            # محاولة استخراج العنوان والشركة والمدينة من العنصر الأب
+            parent = a.find_parent(['article', 'div'], class_=re.compile(r'card|teaser|job|result', re.I))
+            if not parent:
+                parent = a.parent
+                
+            text = parent.get_text(separator='|', strip=True) if parent else a.get_text(strip=True)
+            
+            # إذا كان النص قصيراً جداً، نتجاهله (قد يكون رابطاً وهمياً)
+            if len(text) < 10: continue
 
-    # جلب تفاصيل أول 15 وظيفة فقط لتجنب إغلاق التطبيق
+            # استخراج أولي (بدون ذكاء اصطناعي)
+            title = a.get_text(strip=True)
+            if not title or len(title) < 5:
+                title = "وظيفة بدون عنوان"
+                
+            # محاولة يائسة لإيجاد المدينة (البحث عن كلمات تدل على المدينة)
+            city = "غير محدد"
+            city_match = re.search(r'([A-ZÄÖÜ][a-zäöüß]+(?:\s[a-zäöüß]+)?)', text)
+            if city_match: city = city_match.group(1)
+
+            jobs.append({
+                "company": "شركة غير محددة",
+                "title": title,
+                "city": city,
+                "link": href,
+                "target_date": target_date,
+                "description": text[:1000],
+                "full_text": text,
+                "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
+            })
+
+    if not jobs:
+        return None, "لم يتم العثور على وظائف. جرب رابطاً آخر."
+
+    # جلب تفاصيل أول 10 وظائف فقط
     if deep_scrape:
-        for j in jobs[:15]: 
+        for j in jobs[:10]: 
             job_res = fetch_page(j['link'])
             if job_res:
                 job_soup = BeautifulSoup(job_res.text, 'html.parser')
                 for s in job_soup(["script", "style"]): s.extract()
+                # البحث عن الشركة
+                company_tag = job_soup.find(class_=re.compile(r'company|firma', re.I))
+                if company_tag: j['company'] = company_tag.get_text(strip=True)
+                
+                # البحث عن المدينة
+                city_tag = job_soup.find(class_=re.compile(r'city|ort|location', re.I))
+                if city_tag: j['city'] = city_tag.get_text(strip=True)
+                
                 text = job_soup.get_text(separator='\n', strip=True)
                 j['full_text'] = text[:5000]
-                j['description'] = text[:1000]
+                j['description'] = text[:1500]
                 time.sleep(0.5)
 
     return jobs, None
@@ -109,22 +119,25 @@ init_db()
 with st.sidebar:
     st.title("🏭 مصنع البيانات")
     
-    st.subheader("🕷️ جلب العروض")
+    st.subheader("🕷️ جلب العروض (بدون API)")
     url_input = st.text_input("رابط الصفحة", value="https://www.azubi.de/beruf/ausbildung-pflegefachfrau/ausbildungsplaetze")
-    deep_scrape = st.checkbox("جلب وصف الوظيفة (أول 15 وظيفة)", value=True)
+    
+    # تمت إعادة خانة التاريخ
+    target_date_input = st.text_input("تاريخ البدء (للفلترة)", value="2027-04")
+    
+    deep_scrape = st.checkbox("جلب التفاصيل (أول 10 وظائف)", value=True)
     
     if st.button("🚀 بدء الزحف"):
         if url_input:
-            with st.spinner("جاري تحليل الصفحة..."):
-                jobs, err = scrape_pure(url_input, deep_scrape)
+            with st.spinner("جاري الزحف وقراءة الروابط..."):
+                jobs, err = scrape_pure(url_input, target_date_input, deep_scrape)
                 if err: 
-                    st.error("حدث خطأ!")
-                    st.info(err)
+                    st.error(err)
                 elif jobs:
                     c = sqlite3.connect(DB)
                     for j in jobs:
-                        c.execute("INSERT INTO jobs (company, title, city, link, description, full_text, email, website, phone, contact_source, map_url) VALUES (?,?,?,?,?,?,?,?,?,?,?)", 
-                                  (j.get('company',''), j.get('title',''), j.get('city',''), j.get('link',''), j.get('description',''), j.get('full_text',''), j.get('email',''), j.get('website',''), j.get('phone',''), j.get('contact_source',''), j.get('map_url','')))
+                        c.execute("INSERT INTO jobs (company, title, city, link, target_date, description, full_text, email, website, phone, contact_source, map_url) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", 
+                                  (j.get('company',''), j.get('title',''), j.get('city',''), j.get('link',''), j.get('target_date',''), j.get('description',''), j.get('full_text',''), j.get('email',''), j.get('website',''), j.get('phone',''), j.get('contact_source',''), j.get('map_url','')))
                     c.commit(); c.close()
                     st.success(f"✅ تم إضافة {len(jobs)} عرض!")
                     st.rerun()
@@ -150,21 +163,29 @@ if not jl:
     st.info("لا توجد عروض بعد. ابدأ الزحف من الشريط الجانبي.")
 else:
     for j in jl:
-        with st.expander(f"{j['title']}"):
+        with st.expander(f"{j['title']} - {j['city']}"):
+            st.write(f"**الشركة:** {j['company']}")
+            st.write(f"**تاريخ البدء:** {j['target_date']}")
             st.write(f"**رابط الوظيفة:** [اضغط هنا]({j['link']})")
             
+            # الدستور (Prompt)
             prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل سحبتها من الموقع.
 --- السياق ---
 الوظيفة: {j['title']}
-الرابط: {j['link']}
+الشركة: {j['company']}
+المدينة: {j['city']}
+تاريخ البدء المطلوب: {j['target_date']}
 وصف الوظيفة: 
 {j['description'] or 'غير متوفر'}
 
+--- الدستور ---
+أنا شاب عمري 20 سنة، لغتي الألمانية B2، أبحث عن تدريب (Ausbildung) وأحتاج إلى سكن (Wohnheim) إن أمكن.
+
 --- المطلوب ---
-اعتماداً على النص أعلاه، اكتب Anschreiben مخصص."""
+اعتماداً على النص أعلاه، اكتب Anschreiben مخصص، واقترح إيميلاً رسمياً لإرساله."""
             
             encoded = urllib.parse.quote(prompt_text)
-            st.link_button("🤖 فتح ChatGPT (مع السياق)", f"https://chatgpt.com/?q={encoded}", use_container_width=True)
+            st.link_button("🤖 فتح ChatGPT (مع السياق والدستور)", f"https://chatgpt.com/?q={encoded}", use_container_width=True)
             
             new_url = st.text_input("رابط المحادثة:", value=j.get('chat_url', ''), key=f"url_{j['id']}")
             if st.button("💾 حفظ", key=f"save_{j['id']}"):
