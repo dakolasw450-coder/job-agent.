@@ -1,2 +1,5 @@
 streamlit
 google-genai
+groq
+curl_cffi
+beautifulsoup4
