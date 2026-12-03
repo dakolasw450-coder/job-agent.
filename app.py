@@ -1,11 +1,11 @@
 import os, sqlite3
 import streamlit as st
-import google.generativeai as genai
+from google import genai
 
 DB = "jobs.db"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-genai.configure(api_key=GEMINI_KEY)
-MODEL = "gemini-2.0-flash"
+client = genai.Client(api_key=GEMINI_KEY)
+MODEL = "gemini-3.8-flash"
 
 def init_db():
     c = sqlite3.connect(DB)
@@ -65,13 +65,21 @@ def chat_with_llm(job, history, user_msg):
 المستخدم: 20 سنة، B2 ألمانية، يريد سكناً.
 ساعده في: كتابة Anschreiben، ترجمة الردود، تعديل النصوص.
 كن عملياً بالعربية مع الأمثلة الألمانية."""
-    model = genai.GenerativeModel(MODEL, system_instruction=sys)
-    gem_hist = []
+
+    # بناء سجل المحادثة
+    contents = []
     for m in history:
-        gem_hist.append({"role":"user" if m['role']=='user' else "model","parts":[m['content']]})
+        role = "user" if m['role'] == 'user' else "model"
+        contents.append({"role": role, "parts": [{"text": m['content']}]})
+    contents.append({"role": "user", "parts": [{"text": user_msg}]})
+
     try:
-        chat = model.start_chat(history=gem_hist)
-        return chat.send_message(user_msg).text
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=contents,
+            config={"system_instruction": sys}
+        )
+        return response.text
     except Exception as e:
         return f"❌ {e}"
 
