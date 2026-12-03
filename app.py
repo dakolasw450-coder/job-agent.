@@ -31,59 +31,15 @@ def update_job(job_id, **kw):
     c.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*kw.values(), job_id))
     c.commit(); c.close()
 
-# ============ أدوات Enrichment (بدون API) ============
-EMAIL_RE = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
-BAD_EMAILS = ['example.com','sentry','.png','.jpg','.jpeg','.gif','.svg','.webp']
-
-def fetch_page(url, timeout=10):
+# ============ أدوات مساعدة ============
+def fetch_page(url, timeout=15):
     try:
         return requests.get(url, impersonate="chrome110", timeout=timeout, allow_redirects=True)
-    except: return None
-
-def find_company_info(company, city):
-    search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(f'{company} {city} Impressum Kontakt')}"
-    res = fetch_page(search_url)
-    if not res: return "", "", "", "لم يتم العثور على الموقع", ""
-    
-    soup = BeautifulSoup(res.text, 'html.parser')
-    website = ""
-    for a in soup.select('a.result__a'):
-        href = a.get('href', '')
-        if 'uddg=' in href:
-            qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-            if 'uddg' in qs:
-                website = qs['uddg'][0]
-                break
-                
-    if not website: return "", "", "", "لم يتم العثور على الموقع", ""
-
-    emails, phone, source = set(), "", "الموقع الرسمي"
-    map_url = f"https://www.google.com/maps/search/?api=1&query={urllib.parse.quote_plus(company + ' ' + city)}"
-
-    page = fetch_page(website)
-    if page:
-        text = page.text
-        emails.update(EMAIL_RE.findall(text))
-        soup = BeautifulSoup(text, 'html.parser')
-        for a in soup.find_all('a', href=True):
-            h = a['href'].lower()
-            if 'impressum' in h or 'kontakt' in h:
-                sub_page = fetch_page(urllib.parse.urljoin(website, a['href']))
-                if sub_page:
-                    emails.update(EMAIL_RE.findall(sub_page.text))
-                    phone_match = re.search(r'(?:Tel|Telefon|Phone)[\s:]*([+0-9][0-9\s\-/]{7,})', sub_page.text, re.I)
-                    if phone_match: phone = phone_match.group(1).strip()
-                    source = "صفحة Impressum/Kontakt"
-                break
-    
-    clean_emails = [e for e in emails if not any(b in e.lower() for b in BAD_EMAILS)]
-    if not clean_emails: source = "لم يتم العثور على إيميل"
-    
-    return website, ", ".join(clean_emails[:2]), phone, source, map_url
+    except Exception as e: 
+        return None
 
 # ============ الزحف الصافي (Pure Scraping) ============
 def scrape_pure(url, deep_scrape=False):
-    """يزحف بدون أي API. يبحث عن بطاقات الوظائف في HTML."""
     res = fetch_page(url, timeout=30)
     if not res: return None, "فشل الاتصال بالموقع."
     
@@ -91,43 +47,46 @@ def scrape_pure(url, deep_scrape=False):
     for s in soup(["script", "style"]): s.extract()
     
     jobs = []
-    # البحث عن الروابط التي تشبه روابط الوظائف (استخراج عام)
-    # نبحث عن أي رابط يحتوي على كلمات مثل job, stelle, ausbildung
+    # البحث عن أي رابط يحتوي على كلمات تدل على وظيفة
     for a in soup.find_all('a', href=True):
         href = a['href']
-        if any(k in href.lower() for k in ['/job/', '/stelle/', 'ausbildung', 'bewerbung']):
-            full_link = urllib.parse.urljoin(url, href)
+        full_link = urllib.parse.urljoin(url, href)
+        
+        if any(k in full_link.lower() for k in ['ausbildungsplatz', 'stellenangebot', '/job/', '/stelle/']):
             title = a.get_text(strip=True)
+            if not title or len(title) < 5: continue
             
-            if len(title) > 5 and full_link not in [j['link'] for j in jobs]:
-                # محاولة استخراج اسم الشركة (نأخذ النص من العنصر الأب)
-                parent_text = a.parent.get_text(separator=' | ', strip=True)[:200] if a.parent else ""
-                
+            title = title.replace('\n', ' ').strip()
+            
+            if full_link not in [j['link'] for j in jobs]:
                 jobs.append({
-                    "company": "غير محدد (من الموقع)",
+                    "company": "غير محدد",
                     "title": title,
                     "city": "غير محدد",
                     "link": full_link,
-                    "description": parent_text,
-                    "full_text": parent_text,
+                    "description": "",
+                    "full_text": "",
                     "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
                 })
     
+    # إذا لم يجد شيئاً، نعرض للمستخدم الروابط لمساعدتنا
     if not jobs:
-        return None, "لم يتم العثور على روابط وظائف في هذه الصفحة. قد تحتاج لتحديث الكود ليتوافق مع تصميم الموقع."
+        all_links = [urllib.parse.urljoin(url, a['href']) for a in soup.find_all('a', href=True)]
+        debug_msg = "لم يتم العثور على روابط وظائف. إليك عينة من الروابط الموجودة في الصفحة:\n\n"
+        debug_msg += "\n".join(all_links[:15])
+        return None, debug_msg
 
-    # Enrichment
+    # جلب تفاصيل كل وظيفة (الوصف) - نحدد 20 وظيفة لتجنب إغلاق التطبيق
     if deep_scrape:
-        for j in jobs:
-            comp, city = j.get('company',''), j.get('city','')
-            if comp and comp != "غير محدد (من الموقع)":
-                site, email, phone, source, map_url = find_company_info(comp, city)
-                j['website'] = site
-                j['email'] = email
-                j['phone'] = phone
-                j['contact_source'] = source
-                j['map_url'] = map_url
-                time.sleep(1)
+        for j in jobs[:20]: 
+            job_res = fetch_page(j['link'])
+            if job_res:
+                job_soup = BeautifulSoup(job_res.text, 'html.parser')
+                for s in job_soup(["script", "style"]): s.extract()
+                text = job_soup.get_text(separator='\n', strip=True)
+                j['full_text'] = text[:5000]
+                j['description'] = text[:1000]
+                time.sleep(0.5)
 
     return jobs, None
 
@@ -139,12 +98,12 @@ with st.sidebar:
     st.title("🏭 مصنع البيانات")
     
     st.subheader("🕷️ جلب العروض (بدون API)")
-    url_input = st.text_input("رابط الصفحة")
-    deep_scrape = st.checkbox("بحث عميق (إيميل وهاتف)", value=True)
+    url_input = st.text_input("رابط الصفحة", value="https://www.azubi.de/beruf/ausbildung-pflegefachfrau/ausbildungsplaetze")
+    deep_scrape = st.checkbox("جلب وصف الوظيفة", value=True, help="سيقوم بفتح أول 20 وظيفة وجلب النص منها.")
     
     if st.button("🚀 بدء الزحف"):
         if url_input:
-            with st.spinner("جاري الزحف (بدون API)..."):
+            with st.spinner("جاري الزحف وقراءة الروابط..."):
                 jobs, err = scrape_pure(url_input, deep_scrape)
                 if err: st.error(err)
                 elif jobs:
@@ -177,22 +136,14 @@ if not jl:
     st.info("لا توجد عروض بعد. ابدأ الزحف من الشريط الجانبي.")
 else:
     for j in jl:
-        with st.expander(f"{j['title']} ({j['city']})"):
+        with st.expander(f"{j['title']}"):
             st.write(f"**رابط الوظيفة:** [اضغط هنا]({j['link']})")
-            st.write(f"**إيميل:** {j['email'] or '❌'} | **هاتف:** {j['phone'] or '❌'}")
-            st.write(f"**مصدر المعلومات:** {j['contact_source']}")
             
             # نص السياق لـ ChatGPT
-            prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل.
---- السياق (مستخرج) ---
-الشركة: {j['company']}
+            prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل سحبتها من الموقع.
+--- السياق ---
 الوظيفة: {j['title']}
-المدينة: {j['city']}
-الموقع الرسمي: {j['website'] or 'غير متوفر'}
-الإيميل: {j['email'] or 'غير متوفر'}
-الهاتف: {j['phone'] or 'غير متوفر'}
-مصدر المعلومة: {j['contact_source']}
-رابط الخريطة: {j['map_url'] or 'غير متوفر'}
+الرابط: {j['link']}
 وصف الوظيفة: 
 {j['description'] or 'غير متوفر'}
 
