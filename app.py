@@ -6,8 +6,14 @@ DB = "jobs.db"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 client = genai.Client(api_key=GEMINI_KEY)
 
-# 🚀 قائمة النماذج (سيحاول الأول، فإن فشل ينتقل للثاني وهكذا)
-MODELS = ["gemini-3.8-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+# 🔥 قائمة النماذج السليمة والمتاحة حالياً فقط
+# تمت إزالة gemini-1.5 نهائياً لأنه أوقف من جوجل
+MODELS = [
+    "gemini-2.5-flash", 
+    "gemini-2.0-flash", 
+    "gemini-3.8-flash", 
+    "gemini-3.7-flash"
+]
 
 def init_db():
     c = sqlite3.connect(DB)
@@ -74,7 +80,6 @@ def chat_with_llm(job, history, user_msg):
         contents.append({"role": role, "parts": [{"text": m['content']}]})
     contents.append({"role": "user", "parts": [{"text": user_msg}]})
 
-    # 🛡️ نظام الحماية (Fallback)
     last_error = ""
     for model_name in MODELS:
         try:
@@ -83,14 +88,12 @@ def chat_with_llm(job, history, user_msg):
                 contents=contents,
                 config={"system_instruction": sys}
             )
-            # إذا نجح، نرجع الرد فوراً
             return response.text
         except Exception as e:
             last_error = str(e)
-            continue # إذا فشل، يجرب النموذج التالي
+            continue
             
-    # إذا فشلت كل النماذج
-    return f"❌ عذراً، جميع النماذج مشغولة حالياً. (الخطأ: {last_error})"
+    return f"❌ عذراً، حدث خطأ في الاتصال بجميع النماذج. (الخطأ: {last_error})"
 
 st.set_page_config(page_title="Job Engine", layout="wide", page_icon="💼")
 init_db()
