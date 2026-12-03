@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 DB = "jobs.db"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 client = genai.Client(api_key=GEMINI_KEY)
-MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.8-flash"]
+MODEL = "gemini-2.0-flash"
 
 def init_db():
     c = sqlite3.connect(DB)
@@ -16,40 +16,17 @@ def init_db():
     CREATE TABLE IF NOT EXISTS jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         company TEXT, title TEXT, city TEXT, link TEXT,
-        description TEXT, 
-        email TEXT, website TEXT, phone TEXT, socials TEXT,
-        status TEXT DEFAULT 'new', chat_url TEXT DEFAULT '',
-        reply_text TEXT, reply_date TEXT,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE TABLE IF NOT EXISTS messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        job_id INTEGER, role TEXT, content TEXT,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        description TEXT, full_text TEXT, 
+        email TEXT, website TEXT, phone TEXT, contact_source TEXT, map_url TEXT,
+        status TEXT DEFAULT 'new', chat_url TEXT DEFAULT ''
     );
     """)
     c.commit(); c.close()
 
-def get_jobs(status_filter=None):
+def get_jobs():
     c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
-    q = "SELECT * FROM jobs"
-    args = ()
-    if status_filter and status_filter != "الكل":
-        q += " WHERE status=?"; args = (status_filter,)
-    q += " ORDER BY (status='replied') DESC, id DESC"
-    rows = c.execute(q, args).fetchall(); c.close()
+    rows = c.execute("SELECT * FROM jobs ORDER BY id DESC").fetchall(); c.close()
     return [dict(r) for r in rows]
-
-def get_messages(job_id):
-    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
-    rows = c.execute("SELECT * FROM messages WHERE job_id=? ORDER BY id", (job_id,)).fetchall()
-    c.close()
-    return [dict(r) for r in rows]
-
-def add_message(job_id, role, content):
-    c = sqlite3.connect(DB)
-    c.execute("INSERT INTO messages (job_id,role,content) VALUES (?,?,?)", (job_id, role, content))
-    c.commit(); c.close()
 
 def update_job(job_id, **kw):
     if not kw: return
@@ -70,7 +47,8 @@ def fetch_page(url, timeout=10):
 def find_company_info(company, city):
     search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(f'{company} {city} Impressum Kontakt')}"
     res = fetch_page(search_url)
-    if not res: return "", "", ""
+    if not res: return "", "", "", "لم يتم العثور على الموقع", ""
+    
     soup = BeautifulSoup(res.text, 'html.parser')
     website = ""
     for a in soup.select('a.result__a'):
@@ -80,9 +58,14 @@ def find_company_info(company, city):
             if 'uddg' in qs:
                 website = qs['uddg'][0]
                 break
-    if not website: return "", "", ""
+                
+    if not website: return "", "", "", "لم يتم العثور على الموقع", ""
 
-    emails, phone = set(), ""
+    emails, phone, source = set(), "", "الموقع الرسمي"
+    
+    # رابط المابس (للتأكيد)
+    map_url = f"https://www.google.com/maps/search/?api=1&query={urllib.parse.quote_plus(company + ' ' + city)}"
+
     page = fetch_page(website)
     if page:
         text = page.text
@@ -96,12 +79,15 @@ def find_company_info(company, city):
                     emails.update(EMAIL_RE.findall(sub_page.text))
                     phone_match = re.search(r'(?:Tel|Telefon|Phone)[\s:]*([+0-9][0-9\s\-/]{7,})', sub_page.text, re.I)
                     if phone_match: phone = phone_match.group(1).strip()
+                    source = "صفحة Impressum/Kontakt الرسمية"
                 break
     
     clean_emails = [e for e in emails if not any(b in e.lower() for b in BAD_EMAILS)]
-    return website, ", ".join(clean_emails[:2]), phone
+    if not clean_emails: source = "لم يتم العثور على إيميل"
+    
+    return website, ", ".join(clean_emails[:2]), phone, source, map_url
 
-# ============ محرك الزحف ============
+# ============ الزحف ============
 def scrape_url(url, target_date="2027-04", deep_scrape=False):
     try:
         res = requests.get(url, impersonate="chrome110", timeout=30)
@@ -111,81 +97,67 @@ def scrape_url(url, target_date="2027-04", deep_scrape=False):
     except Exception as e:
         return None, f"فشل الزحف: {e}"
 
-    # 🔥 هنا أضفنا description لكي نستخرج وصف الوظيفة
     prompt = f"""استخرج الوظائف التي تبدأ في {target_date} من النص التالي. 
-أرجع JSON نقي فقط يحتوي على: company, title, city, link, description (وصف مختصر للوظيفة والمهام).
-مثال: [{{"company":"AWO","title":"Pflegefachmann","city":"Berlin","link":"","description":"..."}}]
+أرجع JSON نقي فقط يحتوي على: company, title, city, link, description (وصف مختصر للوظيفة).
 النص: {text}"""
     
-    jobs = None
-    for model in MODELS:
-        try:
-            resp = client.models.generate_content(model=model, contents=prompt)
-            out = resp.text.strip().replace("```json", "").replace("```", "").strip()
-            a, b = out.find('['), out.rfind(']')
-            if a != -1:
-                jobs = json.loads(out[a:b+1])
-                break
-        except: continue
-        
-    if not jobs: return None, "فشل الذكاء الاصطناعي في استخراج العروض."
+    try:
+        resp = client.models.generate_content(model=MODEL, contents=prompt)
+        out = resp.text.strip().replace("```json", "").replace("```", "").strip()
+        a, b = out.find('['), out.rfind(']')
+        jobs = json.loads(out[a:b+1]) if a != -1 else []
+    except Exception as e:
+        return None, f"فشل استخراج البيانات: {e}"
 
     if deep_scrape:
         for j in jobs:
             comp, city = j.get('company',''), j.get('city','')
             if comp:
-                site, email, phone = find_company_info(comp, city)
+                site, email, phone, source, map_url = find_company_info(comp, city)
                 j['website'] = site
                 j['email'] = email
                 j['phone'] = phone
+                j['contact_source'] = source
+                j['map_url'] = map_url
+                # نضع النص الأصلي كاملاً للتوثيق
+                j['full_text'] = text[:10000] 
                 time.sleep(1)
 
     return jobs, None
-
-def chat_with_llm(job, history, user_msg):
-    sys = f"أنت مساعد تقديمات ألمانية. سياق العرض: {job['company']} - {job['title']} في {job['city']}. الوصف: {job['description']}. الإيميل: {job['email']}. المستخدم: 20 سنة، B2، يريد سكناً."
-    contents = [{"role": "user" if m['role']=='user' else "model", "parts": [{"text": m['content']}]} for m in history]
-    contents.append({"role": "user", "parts": [{"text": user_msg}]})
-    for model_name in MODELS:
-        try:
-            res = client.models.generate_content(model=model_name, contents=contents, config={"system_instruction": sys})
-            return res.text
-        except: pass 
-    return "عذراً، حدث خطأ."
 
 # ============ واجهة المستخدم ============
 st.set_page_config(page_title="Job Engine", layout="wide", page_icon="💼")
 init_db()
 
 with st.sidebar:
-    st.title("💼 Job Engine")
+    st.title("🏭 مصنع البيانات")
     
-    st.subheader("🕷️ محرك الزحف")
+    st.subheader("🕷️ جلب العروض")
     url_input = st.text_input("رابط الصفحة")
     date_input = st.text_input("تاريخ البدء", value="2027-04")
-    deep_scrape = st.checkbox("بحث عميق (Enrichment)", value=True)
+    deep_scrape = st.checkbox("بحث عميق (إيميل، هاتف، مصدر)", value=True)
     
     if st.button("🚀 بدء الزحف"):
         if url_input:
-            with st.spinner("جاري سحب العروض..."):
+            with st.spinner("جاري سحب العروض والتأكد من المصادر..."):
                 jobs, err = scrape_url(url_input, date_input, deep_scrape)
                 if err: st.error(err)
                 elif jobs:
                     c = sqlite3.connect(DB)
                     for j in jobs:
-                        c.execute("INSERT INTO jobs (company, title, city, link, description, email, website, phone) VALUES (?,?,?,?,?,?,?,?)", 
-                                  (j.get('company',''), j.get('title',''), j.get('city',''), j.get('link',''), j.get('description',''), j.get('email',''), j.get('website',''), j.get('phone','')))
+                        c.execute("INSERT INTO jobs (company, title, city, link, description, full_text, email, website, phone, contact_source, map_url) VALUES (?,?,?,?,?,?,?,?,?,?,?)", 
+                                  (j.get('company',''), j.get('title',''), j.get('city',''), j.get('link',''), j.get('description',''), j.get('full_text',''), j.get('email',''), j.get('website',''), j.get('phone',''), j.get('contact_source',''), j.get('map_url','')))
                     c.commit(); c.close()
                     st.success(f"✅ تم إضافة {len(jobs)} عرض!")
                     st.rerun()
         else: st.warning("أدخل رابطاً أولاً.")
             
     st.divider()
-    st.metric("الإجمالي", len(get_jobs()))
-    filt = st.selectbox("فلتر الحالة", ["الكل","replied","sent","drafted","new"])
+    st.metric("إجمالي العروض", len(get_jobs()))
     
+    # تصدير الإكسل
     st.divider()
-    st.subheader("📥 النسخ الاحتياطي (Excel)")
+    st.subheader("📥 تحميل الإكسل")
     df = pd.DataFrame(get_jobs())
     if not df.empty:
         towrite = io.BytesIO()
@@ -194,86 +166,52 @@ with st.sidebar:
         st.download_button(
             label="⬇️ تحميل ملف Excel",
             data=towrite,
-            file_name="Jobs_Export.xlsx",
+            file_name="Jobs_Data.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
-        st.caption("💡 هذا الملف يحتوي على وصف الوظيفة، يمكنك رفعه لـ DeepSeek مباشرة.")
+        st.caption("💡 الملف يحتوي على مصدر المعلومة ورابط المابس.")
     else:
         st.info("لا توجد بيانات للتصدير.")
 
-tab_jobs, tab_chat = st.tabs(["📋 العروض", "💬 المحادثة"])
-
-with tab_jobs:
-    jl = get_jobs(filt)
-    if not jl: st.info("لا توجد عروض. استخدم الزاحف.")
+st.title("📋 سجل العروض")
+jl = get_jobs()
+if not jl:
+    st.info("لا توجد عروض بعد. ابدأ الزحف من الشريط الجانبي.")
+else:
     for j in jl:
-        emoji = {"replied":"🔴","sent":"🟡","drafted":"🟠","new":"⚪"}.get(j['status'],"⚪")
-        with st.expander(f"{emoji} {j['company']} — {j['title']} ({j['city']})"):
+        with st.expander(f"{j['company']} — {j['title']} ({j['city']})"):
             st.write(f"**إيميل:** {j['email'] or '❌'} | **هاتف:** {j['phone'] or '❌'}")
-            if j.get('chat_url'):
-                st.success(f"🔗 **محادثة محفوظة:** [اضغط لفتحها]({j['chat_url']})")
-            if st.button("💬 إدارة العرض", key=f"o{j['id']}"):
-                st.session_state['active'] = j['id']
-                st.rerun()
-
-with tab_chat:
-    aid = st.session_state.get('active')
-    if not aid: st.info("اختر عرضاً من التبويب الأول.")
-    else:
-        job = next((x for x in get_jobs() if x['id']==aid), None)
-        st.subheader(f"💬 {job['company']} — {job['title']}")
-        
-        prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل وأريدك أن تتصرف كخبير توظيف ألماني.
---- السياق ---
-الشركة: {job['company']}
-الوظيفة: {job['title']}
-المدينة: {job['city']}
-رابط العرض: {job['link']}
-الموقع الرسمي: {job['website'] or 'غير متوفر'}
-الإيميل: {job['email'] or 'غير متوفر'}
-الهاتف: {job['phone'] or 'غير متوفر'}
-وصف الوظيفة: {job['description'] or 'غير متوفر'}
---- معلوماتي ---
-عمري 20 سنة، لغتي الألمانية B2، أبحث عن تدريب (Ausbildung) وأحتاج سكناً.
---- المطلوب ---
-الرجاء كتابة Anschreiben مخصص، واقتراح بريد إلكتروني رسمي لإرساله."""
-        
-        encoded_prompt = urllib.parse.quote(prompt_text)
-        
-        st.write("### 🚀 أرسل هذا السياق إلى نموذجك المفضل:")
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            st.link_button("🤖 ChatGPT", f"https://chatgpt.com/?q={encoded_prompt}", use_container_width=True)
-        with col2:
-            st.link_button("🧠 Claude", f"https://claude.ai/new?q={encoded_prompt}", use_container_width=True)
-        with col3:
-            st.link_button("✨ Gemini", f"https://gemini.google.com/app", use_container_width=True)
+            st.write(f"**مصدر المعلومات:** {j['contact_source']}")
+            if j['map_url']:
+                st.markdown(f"🗺️ [تأكيد الموقع على Google Maps]({j['map_url']})")
             
-        st.write("👇 **لـ DeepSeek أو غيره (انسخ النص):**")
-        st.code(prompt_text, language="text")
-        
-        st.write("---")
-        st.write("### 📥 حفظ رابط المحادثة:")
-        new_url = st.text_input("الصق رابط المحادثة هنا للرجوع إليها لاحقاً:", value=job.get('chat_url', ''))
-        if st.button("💾 حفظ الرابط"):
-            update_job(aid, chat_url=new_url)
-            st.success("✅ تم الحفظ!")
-            st.rerun()
+            # بناء سياق يعتمد على النص المسحوب وليس الرابط
+            prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل (لقد سحب النص من الموقع بواسطة أداة).
+--- السياق (مستخرج) ---
+الشركة: {j['company']}
+الوظيفة: {j['title']}
+المدينة: {j['city']}
+الموقع الرسمي: {j['website'] or 'غير متوفر'}
+الإيميل: {j['email'] or 'غير متوفر'}
+الهاتف: {j['phone'] or 'غير متوفر'}
+مصدر المعلومة: {j['contact_source']}
+رابط الخريطة: {j['map_url'] or 'غير متوفر'}
+وصف الوظيفة: 
+{j['description'] or 'غير متوفر'}
 
-        st.write("---")
-        st.write("### 💬 محادثة سريعة (داخل التطبيق):")
-        hist = get_messages(aid)
-        for m in hist:
-            with st.chat_message("user" if m['role']=='user' else "assistant"):
-                st.write(m['content'])
-        txt = st.chat_input("اكتب رسالتك...")
-        if txt:
-            add_message(aid, "user", txt)
-            with st.chat_message("user"): st.write(txt)
-            with st.chat_message("assistant"):
-                with st.spinner("يفكر..."):
-                    resp = chat_with_llm(job, hist, txt)
-                st.write(resp)
-            add_message(aid, "assistant", resp)
-            st.rerun()
+--- معلوماتي ---
+عمري 20 سنة، لغتي B2، أبحث عن تدريب وأحتاج سكناً.
+
+--- المطلوب ---
+اعتماداً على النص أعلاه، اكتب Anschreiben مخصص، واقترح بريداً رسمياً.
+(ملاحظة: لا تحاول فتح الروابط، النص جاهز أمامك)."""
+            
+            encoded = urllib.parse.quote(prompt_text)
+            st.link_button("🤖 فتح ChatGPT (مع السياق الكامل)", f"https://chatgpt.com/?q={encoded}", use_container_width=True)
+            
+            new_url = st.text_input("رابط المحادثة لحفظها:", value=j.get('chat_url', ''), key=f"url_{j['id']}")
+            if st.button("💾 حفظ الرابط", key=f"save_{j['id']}"):
+                update_job(j['id'], chat_url=new_url)
+                st.success("تم الحفظ!")
+                st.rerun()
