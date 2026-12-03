@@ -5,7 +5,9 @@ from google import genai
 DB = "jobs.db"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 client = genai.Client(api_key=GEMINI_KEY)
-MODEL = "gemini-3.8-flash"
+
+# 🔥 استخدمنا هذا الطراز المستقر لتجنب خطأ 503
+MODEL = "gemini-1.5-flash"
 
 def init_db():
     c = sqlite3.connect(DB)
@@ -66,7 +68,6 @@ def chat_with_llm(job, history, user_msg):
 ساعده في: كتابة Anschreiben، ترجمة الردود، تعديل النصوص.
 كن عملياً بالعربية مع الأمثلة الألمانية."""
 
-    # بناء سجل المحادثة
     contents = []
     for m in history:
         role = "user" if m['role'] == 'user' else "model"
@@ -81,7 +82,7 @@ def chat_with_llm(job, history, user_msg):
         )
         return response.text
     except Exception as e:
-        return f"❌ {e}"
+        return f"❌ خطأ: {e}"
 
 st.set_page_config(page_title="Job Engine", layout="wide", page_icon="💼")
 init_db()
