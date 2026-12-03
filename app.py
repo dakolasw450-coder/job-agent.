@@ -31,14 +31,13 @@ def update_job(job_id, **kw):
     c.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*kw.values(), job_id))
     c.commit(); c.close()
 
-# ============ أدوات مساعدة ============
 def fetch_page(url, timeout=15):
     try:
         return requests.get(url, impersonate="chrome110", timeout=timeout, allow_redirects=True)
-    except Exception as e: 
+    except Exception: 
         return None
 
-# ============ الزحف الصافي (Pure Scraping) ============
+# ============ الزحف الصافي (بدون API) ============
 def scrape_pure(url, deep_scrape=False):
     res = fetch_page(url, timeout=30)
     if not res: return None, "فشل الاتصال بالموقع."
@@ -47,38 +46,51 @@ def scrape_pure(url, deep_scrape=False):
     for s in soup(["script", "style"]): s.extract()
     
     jobs = []
-    # البحث عن أي رابط يحتوي على كلمات تدل على وظيفة
-    for a in soup.find_all('a', href=True):
-        href = a['href']
-        full_link = urllib.parse.urljoin(url, href)
-        
-        if any(k in full_link.lower() for k in ['ausbildungsplatz', 'stellenangebot', '/job/', '/stelle/']):
-            title = a.get_text(strip=True)
-            if not title or len(title) < 5: continue
-            
-            title = title.replace('\n', ' ').strip()
-            
-            if full_link not in [j['link'] for j in jobs]:
+    seen_links = set()
+    all_links_found = []
+
+    # استراتيجية 1: البحث عن العناوين (H2, H3) وسحب الرابط بداخلها
+    for h in soup.find_all(['h2', 'h3', 'h4']):
+        a = h.find('a', href=True)
+        if a:
+            href = urllib.parse.urljoin(url, a['href'])
+            title = h.get_text(strip=True)
+            if len(title) > 5 and href not in seen_links and not any(x in href.lower() for x in ['mailto', 'tel', 'javascript']):
+                seen_links.add(href)
                 jobs.append({
-                    "company": "غير محدد",
-                    "title": title,
-                    "city": "غير محدد",
-                    "link": full_link,
-                    "description": "",
-                    "full_text": "",
-                    "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
+                    "company": "غير محدد", "title": title, "city": "غير محدد", "link": href,
+                    "description": "", "full_text": "", "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
                 })
-    
-    # إذا لم يجد شيئاً، نعرض للمستخدم الروابط لمساعدتنا
+
+    # استراتيجية 2: إذا فشلت الأولى، نبحث عن أي عنصر يحتوي على كلاس يدل على وظيفة
     if not jobs:
-        all_links = [urllib.parse.urljoin(url, a['href']) for a in soup.find_all('a', href=True)]
-        debug_msg = "لم يتم العثور على روابط وظائف. إليك عينة من الروابط الموجودة في الصفحة:\n\n"
-        debug_msg += "\n".join(all_links[:15])
+        for div in soup.find_all(class_=re.compile(r'job|stelle|ausbildung|card|teaser', re.I)):
+            a = div.find('a', href=True)
+            if a:
+                href = urllib.parse.urljoin(url, a['href'])
+                title = div.get_text(separator=' ', strip=True)[:100]
+                if len(title) > 10 and href not in seen_links and not any(x in href.lower() for x in ['mailto', 'tel', 'javascript']):
+                    seen_links.add(href)
+                    jobs.append({
+                        "company": "غير محدد", "title": title, "city": "غير محدد", "link": href,
+                        "description": "", "full_text": "", "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
+                    })
+
+    # إذا لم نجد شيئاً، نجمع كل الروابط لنعرضها للمستخدم
+    if not jobs:
+        for a in soup.find_all('a', href=True):
+            href = urllib.parse.urljoin(url, a['href'])
+            title = a.get_text(strip=True)
+            if len(title) > 10 and not any(x in href.lower() for x in ['mailto', 'tel', 'javascript', 'facebook', 'instagram', 'linkedin']):
+                all_links_found.append(f"{title} -> {href}")
+        
+        debug_msg = "لم يتم العثور على وظائف بالطرق التقليدية. إليك كل الروابط الموجودة في الصفحة لتختار منها:\n\n"
+        debug_msg += "\n".join(all_links_found[:20])
         return None, debug_msg
 
-    # جلب تفاصيل كل وظيفة (الوصف) - نحدد 20 وظيفة لتجنب إغلاق التطبيق
+    # جلب تفاصيل أول 15 وظيفة فقط لتجنب إغلاق التطبيق
     if deep_scrape:
-        for j in jobs[:20]: 
+        for j in jobs[:15]: 
             job_res = fetch_page(j['link'])
             if job_res:
                 job_soup = BeautifulSoup(job_res.text, 'html.parser')
@@ -97,15 +109,17 @@ init_db()
 with st.sidebar:
     st.title("🏭 مصنع البيانات")
     
-    st.subheader("🕷️ جلب العروض (بدون API)")
+    st.subheader("🕷️ جلب العروض")
     url_input = st.text_input("رابط الصفحة", value="https://www.azubi.de/beruf/ausbildung-pflegefachfrau/ausbildungsplaetze")
-    deep_scrape = st.checkbox("جلب وصف الوظيفة", value=True, help="سيقوم بفتح أول 20 وظيفة وجلب النص منها.")
+    deep_scrape = st.checkbox("جلب وصف الوظيفة (أول 15 وظيفة)", value=True)
     
     if st.button("🚀 بدء الزحف"):
         if url_input:
-            with st.spinner("جاري الزحف وقراءة الروابط..."):
+            with st.spinner("جاري تحليل الصفحة..."):
                 jobs, err = scrape_pure(url_input, deep_scrape)
-                if err: st.error(err)
+                if err: 
+                    st.error("حدث خطأ!")
+                    st.info(err)
                 elif jobs:
                     c = sqlite3.connect(DB)
                     for j in jobs:
@@ -139,7 +153,6 @@ else:
         with st.expander(f"{j['title']}"):
             st.write(f"**رابط الوظيفة:** [اضغط هنا]({j['link']})")
             
-            # نص السياق لـ ChatGPT
             prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل سحبتها من الموقع.
 --- السياق ---
 الوظيفة: {j['title']}
