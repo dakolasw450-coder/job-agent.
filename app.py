@@ -1,19 +1,15 @@
-import os, sqlite3
+import os, sqlite3, urllib.parse
 import streamlit as st
 from google import genai
+from groq import Groq
 
 DB = "jobs.db"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-client = genai.Client(api_key=GEMINI_KEY)
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 
-# 🔥 قائمة النماذج السليمة والمتاحة حالياً فقط
-# تمت إزالة gemini-1.5 نهائياً لأنه أوقف من جوجل
-MODELS = [
-    "gemini-2.5-flash", 
-    "gemini-2.0-flash", 
-    "gemini-3.8-flash", 
-    "gemini-3.7-flash"
-]
+client = genai.Client(api_key=GEMINI_KEY)
+groq_client = Groq(api_key=GROQ_KEY)
+MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.8-flash"]
 
 def init_db():
     c = sqlite3.connect(DB)
@@ -22,7 +18,8 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         company TEXT, title TEXT, city TEXT, link TEXT,
         email TEXT, website TEXT, phone TEXT, socials TEXT,
-        status TEXT DEFAULT 'new',
+        status TEXT DEFAULT 'new', 
+        chat_url TEXT DEFAULT '', 
         reply_text TEXT, reply_date TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
@@ -63,37 +60,22 @@ def update_job(job_id, **kw):
     c.commit(); c.close()
 
 def chat_with_llm(job, history, user_msg):
-    sys = f"""أنت مساعد تقديمات ألمانية. سياق العرض:
-- الشركة: {job['company']}
-- الوظيفة: {job['title']}
-- المدينة: {job['city']}
-- الرابط: {job['link']}
-- الإيميل: {job['email'] or 'غير محدد'}
-
-المستخدم: 20 سنة، B2 ألمانية، يريد سكناً.
-ساعده في: كتابة Anschreiben، ترجمة الردود، تعديل النصوص.
-كن عملياً بالعربية مع الأمثلة الألمانية."""
-
-    contents = []
-    for m in history:
-        role = "user" if m['role'] == 'user' else "model"
-        contents.append({"role": role, "parts": [{"text": m['content']}]})
+    sys = f"أنت مساعد تقديمات ألمانية. سياق العرض: {job['company']} - {job['title']} في {job['city']}. الإيميل: {job['email']}. المستخدم: 20 سنة، B2، يريد سكناً."
+    contents = [{"role": "user" if m['role']=='user' else "model", "parts": [{"text": m['content']}]} for m in history]
     contents.append({"role": "user", "parts": [{"text": user_msg}]})
 
-    last_error = ""
     for model_name in MODELS:
         try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config={"system_instruction": sys}
-            )
-            return response.text
-        except Exception as e:
-            last_error = str(e)
-            continue
-            
-    return f"❌ عذراً، حدث خطأ في الاتصال بجميع النماذج. (الخطأ: {last_error})"
+            res = client.models.generate_content(model=model_name, contents=contents, config={"system_instruction": sys})
+            return f"🤖 (Gemini):\n\n{res.text}"
+        except Exception: pass 
+
+    try:
+        g_msgs = [{"role": "system", "content": sys}] + [{"role": "user" if m['role']=='user' else "assistant", "content": m['content']} for m in history] + [{"role": "user", "content": user_msg}]
+        res = groq_client.chat.completions.create(messages=g_msgs, model="llama-3.3-70b-versatile")
+        return f"🤖 (Groq):\n\n{res.choices[0].message.content}"
+    except Exception as e:
+        return f"❌ خطأ: {e}"
 
 st.set_page_config(page_title="Job Engine", layout="wide", page_icon="💼")
 init_db()
@@ -101,17 +83,12 @@ init_db()
 with st.sidebar:
     st.title("💼 Job Engine")
     jobs = get_jobs()
-    st.metric("الإجمالي", len(jobs))
-    c1, c2 = st.columns(2)
-    c1.metric("🔴 ردّت", sum(1 for j in jobs if j['status']=='replied'))
-    c2.metric("🟡 أُرسل", sum(1 for j in jobs if j['status']=='sent'))
-    st.divider()
+    st.metric("إجمالي العروض", len(jobs))
     filt = st.selectbox("فلتر الحالة", ["الكل","replied","sent","drafted","new"])
     st.divider()
     if st.button("➕ إضافة عرض تجريبي"):
         c = sqlite3.connect(DB)
-        c.execute("INSERT INTO jobs (company,title,city,link,email) VALUES (?,?,?,?,?)",
-                  ("AWO Test","Pflegefachmann","Berlin","https://awo.de","info@awo.de"))
+        c.execute("INSERT INTO jobs (company,title,city,link,email) VALUES (?,?,?,?,?)", ("AWO Test","Pflegefachmann","Berlin","https://awo.de","info@awo.de"))
         c.commit(); c.close(); st.rerun()
 
 tab_jobs, tab_chat = st.tabs(["📋 العروض", "💬 المحادثة"])
@@ -124,7 +101,12 @@ with tab_jobs:
         emoji = {"replied":"🔴","sent":"🟡","drafted":"🟠","new":"⚪"}.get(j['status'],"⚪")
         with st.expander(f"{emoji} {j['company']} — {j['title']} ({j['city']})"):
             st.write(f"**إيميل:** {j['email'] or '❌'}")
-            if st.button("💬 فتح المحادثة", key=f"o{j['id']}"):
+            
+            # 🌟 هنا السحر: إذا كان هناك رابط محادثة محفوظ، نظهره كزر أخضر
+            if j.get('chat_url'):
+                st.success(f"🔗 **محادثة محفوظة:** [اضغط هنا للدخول للمحادثة القديمة]({j['chat_url']})")
+                
+            if st.button("💬 إدارة العرض", key=f"o{j['id']}"):
                 st.session_state['active'] = j['id']
                 st.rerun()
 
@@ -135,6 +117,30 @@ with tab_chat:
     else:
         job = next((x for x in get_jobs() if x['id']==aid), None)
         st.subheader(f"💬 {job['company']} — {job['title']}")
+        
+        # 1️⃣ نفخ المحادثة (تجهيز النص وفتح ChatGPT)
+        prompt_text = f"أنا أتقدم لوظيفة {job['title']} في شركة {job['company']} بمدينة {job['city']}. رابط العرض: {job['link']}. إيميلي هو {job['email']}. أنا عمري 20 سنة، لغتي B2، وأبحث عن سكن. الرجاء مساعدتي في كتابة Anschreiben مخصص لهذه الشركة."
+        encoded_prompt = urllib.parse.quote(prompt_text)
+        chatgpt_url = f"https://chatgpt.com/?q={encoded_prompt}"
+        
+        st.write("### 🚀 1. ابدأ المحادثة في ChatGPT:")
+        st.link_button("🤖 فتح في ChatGPT (مع نقل السياق)", chatgpt_url, use_container_width=True)
+        
+        st.write("---")
+        
+        # 2️⃣ لصق الرابط وحفظه
+        st.write("### 📥 2. احفظ رابط المحادثة للرجوع إليها لاحقاً:")
+        st.info("بعد أن تنتهي من المحادثة في ChatGPT، انسخ رابطها من المتصفح والصقه هنا.")
+        new_url = st.text_input("الصق رابط المحادثة هنا (مثلاً: https://chatgpt.com/c/12345...)", value=job.get('chat_url', ''))
+        if st.button("💾 حفظ الرابط"):
+            update_job(aid, chat_url=new_url)
+            st.success("✅ تم الحفظ بنجاح! سيظهر كزر أخضر في قائمة العروض.")
+            st.rerun()
+
+        st.write("---")
+        
+        # 3️⃣ المحادثة الداخلية (احتياطية)
+        st.write("### 💬 3. محادثة سريعة (داخل التطبيق):")
         hist = get_messages(aid)
         for m in hist:
             with st.chat_message("user" if m['role']=='user' else "assistant"):
@@ -149,8 +155,3 @@ with tab_chat:
                 st.write(resp)
             add_message(aid, "assistant", resp)
             st.rerun()
-        st.divider()
-        opts = ["new","drafted","sent","replied"]
-        ns = st.selectbox("الحالة", opts, index=opts.index(job['status']))
-        if st.button("حفظ الحالة"):
-            update_job(aid, status=ns); st.rerun()
