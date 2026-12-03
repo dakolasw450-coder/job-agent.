@@ -1,7 +1,7 @@
-import os, sqlite3, urllib.parse, time, re, io, json
+import os, sqlite3, urllib.parse, time, re, io, asyncio
 import streamlit as st
 import pandas as pd
-from curl_cffi import requests
+from playwright.async_api import async_playwright
 from bs4 import BeautifulSoup
 
 DB = "jobs.db"
@@ -31,72 +31,47 @@ def update_job(job_id, **kw):
     c.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*kw.values(), job_id))
     c.commit(); c.close()
 
-def fetch_page(url, timeout=15):
-    try:
-        return requests.get(url, impersonate="chrome110", timeout=timeout, allow_redirects=True)
-    except Exception: 
-        return None
-
-# ============ الزحف الجذري (بدون API) ============
-def scrape_pure(url, target_date, deep_scrape=False):
-    res = fetch_page(url, timeout=30)
-    if not res: return None, "فشل الاتصال بالموقع."
-    
-    soup = BeautifulSoup(res.text, 'html.parser')
+# ============ محرك الزحف بمتصفح Playwright ============
+async def scrape_with_browser(url, target_date):
     jobs = []
-
-    # 1. محاولة سحب البيانات المخفية (Next.js / JSON-LD)
-    next_data = soup.find('script', id='__NEXT_DATA__')
-    if next_data:
+    async with async_playwright() as p:
+        # تشغيل متصفح كروم مخفي
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        
         try:
-            data = json.loads(next_data.string)
-            # البحث في البيانات عن مصفوفة الوظائف
-            json_str = json.dumps(data)
-            # البحث عن أي كائن يحتوي على 'title' و 'company'
-            matches = re.findall(r'\{[^{}]*"title"[^{}]*\}', json_str)
-            for m in matches:
-                try:
-                    item = json.loads(m)
-                    if 'title' in item and ('company' in item or 'employer' in item):
+            # فتح الموقع وانتظار تحميل الشبكة (ليتم تحميل الجافاسكريبت)
+            await page.goto(url, wait_until="networkidle", timeout=60000)
+            await page.wait_for_timeout(3000) # انتظار إضافي 3 ثواني
+            
+            html = await page.content()
+            soup = BeautifulSoup(html, 'html.parser')
+            
+            # البحث عن الروابط (بطاقات الوظائف)
+            for a in soup.find_all('a', href=True):
+                href = urllib.parse.urljoin(url, a['href'])
+                if '/ausbildungsplatz/' in href or '/job/' in href:
+                    title = a.get_text(strip=True)
+                    if len(title) > 5:
+                        # محاولة استخراج النص المحيط (الشركة والمدينة)
+                        parent = a.find_parent(['article', 'div'])
+                        context = parent.get_text(separator=' | ', strip=True)[:300] if parent else title
+                        
                         jobs.append({
-                            "company": item.get('company', item.get('employer', 'غير محدد')),
-                            "title": item.get('title', 'بدون عنوان'),
-                            "city": item.get('city', 'غير محدد'),
-                            "link": urllib.parse.urljoin(url, item.get('url', item.get('link', ''))),
-                            "target_date": target_date,
-                            "description": item.get('description', ''),
-                            "full_text": json.dumps(item, ensure_ascii=False),
+                            "company": "غير محدد", 
+                            "title": title, 
+                            "city": "غير محدد", 
+                            "link": href,
+                            "target_date": target_date, 
+                            "description": context, 
+                            "full_text": context,
                             "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
                         })
-                except: pass
-        except: pass
-
-    # 2. إذا لم نجد JSON، نبحث عن روابط الوظائف بعنف
-    if not jobs:
-        for a in soup.find_all('a', href=True):
-            href = urllib.parse.urljoin(url, a['href'])
-            if '/ausbildungsplatz/' in href or 'beruf/' in href:
-                title = a.get_text(strip=True)
-                if len(title) > 5:
-                    jobs.append({
-                        "company": "غير محدد", "title": title, "city": "غير محدد", "link": href,
-                        "target_date": target_date, "description": "", "full_text": "",
-                        "website": "", "email": "", "phone": "", "contact_source": "", "map_url": ""
-                    })
-
-    # 3. إذا فشل كل شيء، نعرض الروابط للتوضيح (حتى لا تضيع جهودك)
-    if not jobs:
-        all_links = []
-        for a in soup.find_all('a', href=True):
-            href = urllib.parse.urljoin(url, a['href'])
-            if href.startswith('http') and url in href:
-                all_links.append(href)
-        
-        unique_links = list(set(all_links))[:15]
-        debug_msg = "عذراً، لم أستطع قراءة تصميم الموقع. لكن إليك 15 رابطاً موجوداً فيه. انسخ أي رابط وأرسله لي، وسأعرف كيف أستخرجها فوراً:\n\n"
-        debug_msg += "\n".join(unique_links)
-        return None, debug_msg
-
+        except Exception as e:
+            return None, f"خطأ في المتصفح: {e}"
+        finally:
+            await browser.close()
+            
     return jobs, None
 
 # ============ واجهة المستخدم ============
@@ -104,28 +79,30 @@ st.set_page_config(page_title="Job Engine", layout="wide", page_icon="💼")
 init_db()
 
 with st.sidebar:
-    st.title("🏭 مصنع البيانات")
+    st.title("🏭 مصنع البيانات (متصفح حقيقي)")
     
     st.subheader("🕷️ جلب العروض")
     url_input = st.text_input("رابط الصفحة", value="https://www.azubi.de/beruf/ausbildung-pflegefachfrau/ausbildungsplaetze")
     target_date_input = st.text_input("تاريخ البدء", value="2027-04")
-    deep_scrape = st.checkbox("جلب التفاصيل", value=False)
     
     if st.button("🚀 بدء الزحف"):
         if url_input:
-            with st.spinner("جاري تحليل الصفحة..."):
-                jobs, err = scrape_pure(url_input, target_date_input, deep_scrape)
+            with st.spinner("جاري تشغيل المتصفح الخفي وقراءة الصفحة..."):
+                # تشغيل دالة الزحف غير المتزامنة
+                jobs, err = asyncio.run(scrape_with_browser(url_input, target_date_input))
+                
                 if err: 
-                    st.error("حدث خطأ!")
-                    st.info(err)
+                    st.error(err)
                 elif jobs:
                     c = sqlite3.connect(DB)
                     for j in jobs:
                         c.execute("INSERT INTO jobs (company, title, city, link, target_date, description, full_text, email, website, phone, contact_source, map_url) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", 
                                   (j.get('company',''), j.get('title',''), j.get('city',''), j.get('link',''), j.get('target_date',''), j.get('description',''), j.get('full_text',''), j.get('email',''), j.get('website',''), j.get('phone',''), j.get('contact_source',''), j.get('map_url','')))
                     c.commit(); c.close()
-                    st.success(f"✅ تم إضافة {len(jobs)} عرض!")
+                    st.success(f"✅ تم إضافة {len(jobs)} عرض بنجاح!")
                     st.rerun()
+                else:
+                    st.warning("لم يتم العثور على وظائف. قد يكون المتصفح بحاجة لتحديث الكود.")
         else: st.warning("أدخل رابطاً أولاً.")
             
     st.divider()
@@ -150,15 +127,15 @@ else:
     for j in jl:
         with st.expander(f"{j['title']} - {j['city']}"):
             st.write(f"**الشركة:** {j['company']}")
-            st.write(f"**تاريخ البدء:** {j['target_date']}")
             st.write(f"**رابط الوظيفة:** [اضغط هنا]({j['link']})")
+            st.write(f"**مقتطف من الوصف:** {j['description'][:200]}...")
             
             prompt_text = f"""مرحباً، سأعطيك تفاصيل عرض عمل سحبتها من الموقع.
 --- السياق ---
 الوظيفة: {j['title']}
 الشركة: {j['company']}
 المدينة: {j['city']}
-تاريخ البدء المطلوب: {j['target_date']}
+تاريخ البدء: {j['target_date']}
 وصف الوظيفة: 
 {j['description'] or 'غير متوفر'}
 
@@ -169,7 +146,7 @@ else:
 اعتماداً على النص أعلاه، اكتب Anschreiben مخصص، واقترح إيميلاً رسمياً لإرساله."""
             
             encoded = urllib.parse.quote(prompt_text)
-            st.link_button("🤖 فتح ChatGPT (مع السياق والدستور)", f"https://chatgpt.com/?q={encoded}", use_container_width=True)
+            st.link_button("🤖 فتح ChatGPT (مع السياق)", f"https://chatgpt.com/?q={encoded}", use_container_width=True)
             
             new_url = st.text_input("رابط المحادثة:", value=j.get('chat_url', ''), key=f"url_{j['id']}")
             if st.button("💾 حفظ", key=f"save_{j['id']}"):
