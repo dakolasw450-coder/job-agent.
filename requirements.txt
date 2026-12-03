@@ -1,5 +1,5 @@
 streamlit
-curl_cffi
+playwright
 beautifulsoup4
 pandas
 openpyxl
