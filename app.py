@@ -1,8 +1,23 @@
 import os, sqlite3, urllib.parse, time, re, io, asyncio
+import nest_asyncio
 import streamlit as st
 import pandas as pd
 from playwright.async_api import async_playwright
 from bs4 import BeautifulSoup
+
+# ==========================================
+# 🛠️ إعدادات هامة لتشغيل Playwright على Streamlit
+# ==========================================
+# 1. إصلاح مشكلة تعارض حلقة الأحداث (Event Loop)
+nest_asyncio.apply()
+
+# 2. تثبيت متصفح Chromium على الخادم (يتم تشغيله مرة واحدة فقط)
+@st.cache_resource
+def install_browser():
+    os.system("playwright install chromium")
+
+install_browser()
+# ==========================================
 
 DB = "jobs.db"
 
