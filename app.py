@@ -8,10 +8,8 @@ from bs4 import BeautifulSoup
 # ==========================================
 # 🛠️ إعدادات هامة لتشغيل Playwright على Streamlit
 # ==========================================
-# 1. إصلاح مشكلة تعارض حلقة الأحداث (Event Loop)
 nest_asyncio.apply()
 
-# 2. تثبيت متصفح Chromium على الخادم (يتم تشغيله مرة واحدة فقط)
 @st.cache_resource
 def install_browser():
     os.system("playwright install chromium")
@@ -50,25 +48,30 @@ def update_job(job_id, **kw):
 async def scrape_with_browser(url, target_date):
     jobs = []
     async with async_playwright() as p:
-        # تشغيل متصفح كروم مخفي
         browser = await p.chromium.launch(headless=True)
         page = await browser.new_page()
         
         try:
-            # فتح الموقع وانتظار تحميل الشبكة (ليتم تحميل الجافاسكريبت)
             await page.goto(url, wait_until="networkidle", timeout=60000)
-            await page.wait_for_timeout(3000) # انتظار إضافي 3 ثواني
+            await page.wait_for_timeout(2000) 
             
+            # --- التعديل الجديد: التمرير لأسفل الصفحة لتحميل العناصر الديناميكية ---
+            for _ in range(3):
+                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                await page.wait_for_timeout(1500)
+            # ----------------------------------------------------------------------
+
             html = await page.content()
             soup = BeautifulSoup(html, 'html.parser')
             
-            # البحث عن الروابط (بطاقات الوظائف)
+            # شروط أوسع للبحث عن الروابط
             for a in soup.find_all('a', href=True):
                 href = urllib.parse.urljoin(url, a['href'])
-                if '/ausbildungsplatz/' in href or '/job/' in href:
+                
+                # التحقق من وجود كلمات مفتاحية شائعة في رابط الوظيفة
+                if any(keyword in href.lower() for keyword in ['/ausbildungsplatz/', '/job/', '/stelle', '/ausbildung/']):
                     title = a.get_text(strip=True)
                     if len(title) > 5:
-                        # محاولة استخراج النص المحيط (الشركة والمدينة)
                         parent = a.find_parent(['article', 'div'])
                         context = parent.get_text(separator=' | ', strip=True)[:300] if parent else title
                         
@@ -102,8 +105,7 @@ with st.sidebar:
     
     if st.button("🚀 بدء الزحف"):
         if url_input:
-            with st.spinner("جاري تشغيل المتصفح الخفي وقراءة الصفحة..."):
-                # تشغيل دالة الزحف غير المتزامنة
+            with st.spinner("جاري تشغيل المتصفح، التمرير، وقراءة الصفحة..."):
                 jobs, err = asyncio.run(scrape_with_browser(url_input, target_date_input))
                 
                 if err: 
